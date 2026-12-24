@@ -308,6 +308,7 @@ async def _save_rescore(
     # written by a step whose ordering is not guaranteed. It replaces every
     # open finding, the governance ones too, and rebuilds those before folding
     # the refactoring queue once.
+    origins_before = await _stored_origins(session, repo.id)
     with timed(stage_timings, "persist.health"):
         await save_full_health_report(
             session,
@@ -317,6 +318,8 @@ async def _save_rescore(
             repo_path=repo_path,
             refresh_governance=True,
         )
+    if await _stored_origins(session, repo.id) != origins_before:
+        await _reread_by_origin(session, repo.id)
     # Rows for the files blamed above, so the next re-score reads them.
     if report.function_blame_rows:
         await replace_git_function_blame_for_files(
@@ -324,6 +327,34 @@ async def _save_rescore(
         )
     if coverage.authoritative:
         await _save_reingested_coverage(session, repo, repo_path, coverage)
+
+
+async def _stored_origins(session: Any, repo_id: str) -> dict[str, str | None]:
+    """The stored ``code_origin`` of each scored file."""
+    from sqlalchemy import select
+
+    from repowise.core.persistence.models import HealthFileMetric
+
+    rows = await session.execute(
+        select(HealthFileMetric.file_path, HealthFileMetric.code_origin).where(
+            HealthFileMetric.repository_id == repo_id
+        )
+    )
+    return {path: origin for path, origin in rows}
+
+
+async def _reread_by_origin(session: Any, repo_id: str) -> None:
+    """Have the routes and statement sites read again.
+
+    Both leave out files by their stored origin, and this update read them
+    before the re-score wrote the new ones. The caller's last step reads a table
+    whose stamp is gone.
+    """
+    from repowise.core.persistence.crud.http_routes import stamp_routes_fingerprint
+    from repowise.core.persistence.crud.statement_sites import stamp_sites_fingerprint
+
+    await stamp_routes_fingerprint(session, repo_id, None)
+    await stamp_sites_fingerprint(session, repo_id, None)
 
 
 async def _save_reingested_coverage(
